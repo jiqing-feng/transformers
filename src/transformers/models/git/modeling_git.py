@@ -25,7 +25,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
-from ...masking_utils import create_causal_mask
+from ...masking_utils import create_causal_mask, create_masks_for_generate
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
@@ -837,7 +837,7 @@ class GitModel(GitPreTrainedModel):
                 attention_mask = torch.cat(
                     [torch.ones_like(image_token_type_ids, dtype=attention_mask.dtype), attention_mask], dim=-1
                 )
-        elif cache is not None and cache_length > 0 and attention_mask is not None and attention_mask.ndim == 2:
+        elif attention_mask is not None and attention_mask.ndim == 2 and cache is not None and cache_length > 0:
             # GIT keeps the image tokens in the cache without placeholder tokens in `input_ids`, so the
             # incoming padding mask is narrower than the cache — widen it over the cached image tokens.
             extended_attention_mask = torch.ones(
@@ -1097,6 +1097,42 @@ class GitForCausalLM(GitPreTrainedModel, GenerationMixin):
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+        )
+
+    def _prepare_cache_for_generation(
+        self, generation_config, model_kwargs, generation_mode, batch_size, max_cache_length
+    ) -> None:
+        # The image tokens are prepended inside `forward`, so a static cache needs room for them on top of the text
+        if model_kwargs.get("pixel_values") is not None:
+            max_cache_length += self.git.encoder.layer[0].attention.self.image_patch_tokens
+        super()._prepare_cache_for_generation(
+            generation_config, model_kwargs, generation_mode, batch_size, max_cache_length
+        )
+
+    def create_masks_for_generate(
+        self,
+        config: GitConfig,
+        inputs_embeds: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        cache: Cache | None,
+        position_ids: torch.Tensor | None = None,
+        is_first_iteration: bool | None = False,
+        **kwargs,
+    ) -> torch.Tensor | None:
+        # The image tokens are prepended inside `forward`, so the prefill mask (which must cover them) is built there
+        if is_first_iteration:
+            return attention_mask
+        # The image tokens are in the cache but not in the 2D padding mask, so widen it over them
+        if attention_mask is not None:
+            num_image_tokens = self.git.encoder.layer[0].attention.self.image_patch_tokens
+            image_mask = attention_mask.new_ones((attention_mask.shape[0], num_image_tokens))
+            attention_mask = torch.cat([image_mask, attention_mask], dim=-1)
+        return create_masks_for_generate(
+            config=config,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            cache=cache,
+            position_ids=position_ids,
         )
 
 
