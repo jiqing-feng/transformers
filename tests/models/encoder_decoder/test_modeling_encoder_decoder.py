@@ -16,12 +16,13 @@
 import tempfile
 import unittest
 
-from transformers import is_torch_available, logging
+from transformers import CompileConfig, is_torch_available, logging
 from transformers.testing_utils import (
     CaptureLogger,
     Expectations,
     require_deterministic_for_xpu,
     require_torch,
+    require_torch_accelerator,
     slow,
     torch_device,
 )
@@ -792,6 +793,31 @@ class BertEncoderDecoderModelTest(EncoderDecoderMixin, unittest.TestCase):
             input_ids, attention_mask, labels=labels, decoder_attention_mask=attention_mask_ignoring_padding
         )
         self.assertNotAlmostEqual(output.loss.item(), ignore_pad_tokens_output.loss.item())
+
+    @require_torch_accelerator  # `generate` only auto-compiles on an accelerator
+    def test_bert2bert_generate_compile_matches_eager(self):
+        torch.manual_seed(0)
+        test_dict = self.prepare_config_and_inputs()
+        encoder_model, decoder_model = self.get_encoder_decoder_model(test_dict["config"], test_dict["decoder_config"])
+        model = EncoderDecoderModel(encoder=encoder_model, decoder=decoder_model).to(torch_device).eval()
+        model.generation_config.decoder_start_token_id = 1
+        model.generation_config.pad_token_id = 0
+        input_ids = test_dict["input_ids"][:1]
+        generate_kwargs = {"do_sample": False, "max_new_tokens": 5, "min_new_tokens": 5}
+
+        eager_output = model.generate(input_ids, **generate_kwargs, disable_compile=True)
+
+        torch._dynamo.reset()
+        torch._dynamo.utils.counters.clear()
+        compiled_output = model.generate(
+            input_ids,
+            **generate_kwargs,
+            cache_implementation="static",
+            compile_config=CompileConfig(fullgraph=True, mode="reduce-overhead"),
+        )
+
+        self.assertEqual(torch._dynamo.utils.counters["stats"]["unique_graphs"], 1)
+        torch.testing.assert_close(eager_output, compiled_output)
 
 
 @require_torch
